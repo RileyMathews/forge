@@ -2,7 +2,7 @@
 name = "forge"
 version = "0.1.0"
 edition = "2024"
-description = "A focused Forgejo pull request CLI"
+description = "A focused Forgejo CLI"
 license = "MIT"
 
 [dependencies]
