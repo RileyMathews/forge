@@ -7,6 +7,11 @@ This is a personal Forgejo CLI.
 - Do not add speculative features, compatibility layers, or broad command coverage.
 - Prefer small, direct implementations with few dependencies.
 
+## Forgejo Interactions
+
+- Always use the CLI built from this repository for Forgejo interactions.
+- Never use `fj`.
+
 ## Forgejo API Reference
 
 Fetch the current instance OpenAPI specification from
