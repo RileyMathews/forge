@@ -3,7 +3,7 @@ use std::{env, error::Error, fs, path::PathBuf, process::Command};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use reqwest::{
     StatusCode,
-    blocking::{Client, RequestBuilder, Response},
+    blocking::{Client, RequestBuilder, Response, multipart},
     header::AUTHORIZATION,
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,27 @@ enum PrCommands {
         /// Path to a Markdown file containing the pull request body
         #[arg(long, value_name = "MARKDOWN_FILE")]
         body: Option<PathBuf>,
+    },
+    /// Create a pull request comment with an uploaded image
+    #[command(group(
+        ArgGroup::new("comment_body")
+            .required(true)
+            .args(["message", "body_file"])
+    ))]
+    Comment {
+        number: u64,
+        /// Inline comment text
+        #[arg(long)]
+        message: Option<String>,
+        /// Path to a Markdown file containing the comment text
+        #[arg(long, value_name = "MARKDOWN_FILE")]
+        body_file: Option<PathBuf>,
+        /// Image to upload and include in the comment
+        #[arg(long, value_name = "IMAGE_FILE")]
+        image: PathBuf,
+        /// Alternative text for the image
+        #[arg(long)]
+        alt: Option<String>,
     },
 }
 
@@ -133,6 +154,23 @@ struct MergePullRequest<'a> {
     method: &'a str,
 }
 
+#[derive(Deserialize)]
+struct Attachment {
+    id: u64,
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Serialize)]
+struct CreateIssueComment<'a> {
+    body: &'a str,
+}
+
+#[derive(Deserialize)]
+struct IssueComment {
+    html_url: String,
+}
+
 struct Repository {
     base_url: Url,
     owner: String,
@@ -169,6 +207,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                 title,
                 body,
             } => edit_pull_request(number, title.as_deref(), body.as_ref()),
+            PrCommands::Comment {
+                number,
+                message,
+                body_file,
+                image,
+                alt,
+            } => comment_on_pull_request(
+                number,
+                message.as_deref(),
+                body_file.as_ref(),
+                &image,
+                alt.as_deref(),
+            ),
         },
     }
 }
@@ -252,6 +303,102 @@ fn merge_pull_request(number: u64, method: MergeMethod) -> Result<(), Box<dyn Er
     Ok(())
 }
 
+fn comment_on_pull_request(
+    number: u64,
+    message: Option<&str>,
+    body_path: Option<&PathBuf>,
+    image_path: &PathBuf,
+    alt: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let notes = match (message, body_path) {
+        (Some(message), None) => message.to_owned(),
+        (None, Some(path)) => read_body(path)?,
+        _ => return Err("provide exactly one of --message or --body-file".into()),
+    };
+    if notes.trim().is_empty() {
+        return Err("comment text cannot be empty".into());
+    }
+    fs::File::open(image_path).map_err(|error| {
+        format!(
+            "could not open image file {}: {error}",
+            image_path.display()
+        )
+    })?;
+
+    let api = Api::from_environment()?;
+    let pull_url = api.pull_request_url(number)?;
+    api.send(api.client.get(pull_url.clone()), &pull_url)?;
+
+    let assets_url = api.pull_request_assets_url(number)?;
+    let form = multipart::Form::new()
+        .file("attachment", image_path)
+        .map_err(|error| {
+            format!(
+                "could not read image file {}: {error}",
+                image_path.display()
+            )
+        })?;
+    let response = api.send(
+        api.client.post(assets_url.clone()).multipart(form),
+        &assets_url,
+    )?;
+    let attachment: Attachment = parse_json(response, &assets_url)?;
+
+    let alt = alt
+        .map(str::to_owned)
+        .or_else(|| {
+            image_path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .filter(|alt| !alt.trim().is_empty())
+        .or_else(|| (!attachment.name.trim().is_empty()).then(|| attachment.name.clone()))
+        .unwrap_or_else(|| "Screenshot".to_owned());
+    let body = format_comment(&notes, &alt, &attachment.browser_download_url);
+    let comments_url = api.pull_request_comments_url(number)?;
+    let request = CreateIssueComment { body: &body };
+    let response = match api
+        .client
+        .post(comments_url.clone())
+        .header(AUTHORIZATION, format!("token {}", api.token))
+        .json(&request)
+        .send()
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return Err(format!(
+                "could not confirm whether the comment was created; attachment {} remains at {}: {error}",
+                attachment.id, attachment.browser_download_url
+            )
+            .into());
+        }
+    };
+
+    if !response.status().is_success() {
+        let comment_error = http_error(response.status(), &comments_url);
+        let asset_url = api.pull_request_asset_url(number, attachment.id)?;
+        let cleanup = api.send(api.client.delete(asset_url.clone()), &asset_url);
+        return match cleanup {
+            Ok(_) => Err(comment_error.into()),
+            Err(cleanup_error) => Err(format!(
+                "{comment_error}; attachment cleanup also failed, so attachment {} remains at {}: {cleanup_error}",
+                attachment.id, attachment.browser_download_url
+            )
+            .into()),
+        };
+    }
+
+    let comment: IssueComment = parse_json(response, &comments_url).map_err(|error| {
+        format!(
+            "the comment may have been created, but its response could not be read; attachment {} is at {}: {error}",
+            attachment.id, attachment.browser_download_url
+        )
+    })?;
+    println!("{}", comment.html_url);
+    Ok(())
+}
+
 impl Api {
     fn from_environment() -> Result<Self, Box<dyn Error>> {
         let token = env::var("FORGEJO_TOKEN").map_err(|_| "FORGEJO_TOKEN is not set")?;
@@ -287,6 +434,31 @@ impl Api {
         ))?)
     }
 
+    fn pull_request_assets_url(&self, number: u64) -> Result<Url, Box<dyn Error>> {
+        Ok(self.repository.base_url.join(&format!(
+            "api/v1/repos/{}/{}/issues/{number}/assets",
+            self.repository.owner, self.repository.name
+        ))?)
+    }
+
+    fn pull_request_asset_url(
+        &self,
+        number: u64,
+        attachment_id: u64,
+    ) -> Result<Url, Box<dyn Error>> {
+        Ok(self.repository.base_url.join(&format!(
+            "api/v1/repos/{}/{}/issues/{number}/assets/{attachment_id}",
+            self.repository.owner, self.repository.name
+        ))?)
+    }
+
+    fn pull_request_comments_url(&self, number: u64) -> Result<Url, Box<dyn Error>> {
+        Ok(self.repository.base_url.join(&format!(
+            "api/v1/repos/{}/{}/issues/{number}/comments",
+            self.repository.owner, self.repository.name
+        ))?)
+    }
+
     fn send(&self, request: RequestBuilder, api_url: &Url) -> Result<Response, Box<dyn Error>> {
         let response = request
             .header(AUTHORIZATION, format!("token {}", self.token))
@@ -314,6 +486,15 @@ fn parse_json<T: for<'de> Deserialize<'de>>(
 fn read_body(path: &PathBuf) -> Result<String, Box<dyn Error>> {
     fs::read_to_string(path)
         .map_err(|error| format!("could not read body file {}: {error}", path.display()).into())
+}
+
+fn format_comment(notes: &str, alt: &str, image_url: &str) -> String {
+    let alt = alt
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace(['\r', '\n'], " ");
+    format!("{}\n\n![{alt}](<{image_url}>)\n", notes.trim_end())
 }
 
 fn current_branch() -> Result<String, Box<dyn Error>> {
@@ -400,7 +581,9 @@ fn http_error(status: StatusCode, api_url: &Url) -> String {
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, repository_from_origin};
+    use reqwest::blocking::Client;
+
+    use super::{Api, Cli, format_comment, repository_from_origin};
 
     #[test]
     fn extracts_host_from_common_origin_urls() {
@@ -414,6 +597,28 @@ mod tests {
             assert_eq!(repository.owner, "owner");
             assert_eq!(repository.name, "repo");
         }
+    }
+
+    #[test]
+    fn builds_pull_request_attachment_and_comment_urls() {
+        let api = Api {
+            client: Client::new(),
+            token: "token".to_owned(),
+            repository: repository_from_origin("https://forge.example.com/owner/repo.git").unwrap(),
+        };
+
+        assert_eq!(
+            api.pull_request_assets_url(12).unwrap().as_str(),
+            "https://forge.example.com/api/v1/repos/owner/repo/issues/12/assets"
+        );
+        assert_eq!(
+            api.pull_request_asset_url(12, 34).unwrap().as_str(),
+            "https://forge.example.com/api/v1/repos/owner/repo/issues/12/assets/34"
+        );
+        assert_eq!(
+            api.pull_request_comments_url(12).unwrap().as_str(),
+            "https://forge.example.com/api/v1/repos/owner/repo/issues/12/comments"
+        );
     }
 
     #[test]
@@ -437,6 +642,71 @@ mod tests {
                 "pr.md",
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn comment_requires_text_and_an_image() {
+        assert!(
+            Cli::try_parse_from([
+                "forge",
+                "pr",
+                "comment",
+                "1",
+                "--message",
+                "Looks good",
+                "--image",
+                "screenshot.png",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "forge",
+                "pr",
+                "comment",
+                "1",
+                "--body-file",
+                "notes.md",
+                "--image",
+                "screenshot.png",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["forge", "pr", "comment", "1", "--image", "screenshot.png",])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["forge", "pr", "comment", "1", "--message", "Looks good",])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "forge",
+                "pr",
+                "comment",
+                "1",
+                "--message",
+                "Looks good",
+                "--body-file",
+                "notes.md",
+                "--image",
+                "screenshot.png",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn formats_comment_markdown() {
+        assert_eq!(
+            format_comment(
+                "Verified the layout.\n\n- Desktop\n- Mobile\n",
+                "Checkout [mobile]\\menu\nview",
+                "https://forge.example.com/attachments/123",
+            ),
+            "Verified the layout.\n\n- Desktop\n- Mobile\n\n![Checkout \\[mobile\\]\\\\menu view](<https://forge.example.com/attachments/123>)\n"
         );
     }
 }
