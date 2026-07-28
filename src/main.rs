@@ -54,6 +54,7 @@ enum PrCommands {
     #[command(group(
         ArgGroup::new("changes")
             .required(true)
+            .multiple(true)
             .args(["title", "body"])
     ))]
     Edit {
@@ -424,5 +425,18 @@ mod tests {
     fn edit_requires_a_change() {
         assert!(Cli::try_parse_from(["forge", "pr", "edit", "1"]).is_err());
         assert!(Cli::try_parse_from(["forge", "pr", "edit", "1", "--title", "New title"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "forge",
+                "pr",
+                "edit",
+                "1",
+                "--title",
+                "New title",
+                "--body",
+                "pr.md",
+            ])
+            .is_ok()
+        );
     }
 }
