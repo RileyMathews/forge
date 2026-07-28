@@ -1,4 +1,10 @@
-use std::{env, error::Error, fs, path::PathBuf, process::Command};
+use std::{
+    env,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use reqwest::{
@@ -9,8 +15,11 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+const SKILL_PATH: &str = ".agents/skills/forge/SKILL.md";
+const SKILL_CONTENT: &str = include_str!("../.agents/skills/forge/SKILL.md");
+
 #[derive(Parser)]
-#[command(about = "A focused Forgejo pull request CLI")]
+#[command(about = "A focused Forgejo CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -25,6 +34,17 @@ enum Commands {
         #[command(subcommand)]
         command: PrCommands,
     },
+    /// Manage the bundled agent skill
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCommands {
+    /// Install the Forge skill in the current repository
+    Install,
 }
 
 #[derive(Subcommand)]
@@ -221,7 +241,25 @@ fn run() -> Result<(), Box<dyn Error>> {
                 alt.as_deref(),
             ),
         },
+        Commands::Skill {
+            command: SkillCommands::Install,
+        } => install_skill(&env::current_dir()?),
     }
+}
+
+fn install_skill(repository: &Path) -> Result<(), Box<dyn Error>> {
+    let path = repository.join(SKILL_PATH);
+    let parent = path.parent().ok_or("skill path has no parent directory")?;
+    fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "could not create skill directory {}: {error}",
+            parent.display()
+        )
+    })?;
+    fs::write(&path, SKILL_CONTENT)
+        .map_err(|error| format!("could not write skill file {}: {error}", path.display()))?;
+    println!("Installed Forge skill at {}", path.display());
+    Ok(())
 }
 
 fn ping() -> Result<(), Box<dyn Error>> {
@@ -583,7 +621,33 @@ mod tests {
 
     use reqwest::blocking::Client;
 
-    use super::{Api, Cli, format_comment, repository_from_origin};
+    use std::{fs, time::SystemTime};
+
+    use super::{
+        Api, Cli, SKILL_CONTENT, SKILL_PATH, format_comment, install_skill, repository_from_origin,
+    };
+
+    #[test]
+    fn parses_skill_install() {
+        assert!(Cli::try_parse_from(["forge", "skill", "install"]).is_ok());
+    }
+
+    #[test]
+    fn installs_bundled_skill() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repository = std::env::temp_dir().join(format!("forge-skill-{unique}"));
+
+        install_skill(&repository).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(repository.join(SKILL_PATH)).unwrap(),
+            SKILL_CONTENT
+        );
+        fs::remove_dir_all(repository).unwrap();
+    }
 
     #[test]
     fn extracts_host_from_common_origin_urls() {

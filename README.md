@@ -15,6 +15,16 @@ cargo run -- --help
 cargo test
 ```
 
+## Agent skill
+
+Install the bundled Forge CLI skill in the current repository:
+
+```sh
+forge skill install
+```
+
+This creates or refreshes `.agents/skills/forge/SKILL.md`.
+
 ## Pull requests
 
 Set `FORGEJO_TOKEN` and run these commands inside a repository whose `origin`
